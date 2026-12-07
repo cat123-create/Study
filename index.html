@@ -1558,23 +1558,43 @@ async function puterConnect(btn){try{if(!window.puter)await loadPuter();const pa
 /* ---------- one AI chain for the website: Puter Claude → free backup AI (your helper) → Quick make ---------- */
 const FREE_AI=''; // ← paste your free AI helper link here, e.g. 'https://study-desk-ai.yourname.workers.dev'
 let aiLast='';
+/* AI running on your own computer (Ollama): free, private and unlimited */
+const OLLAMA='http://localhost:11434';let ollamaModel=null;
+async function findOllama(){if(inClaudeApp())return;try{const ac=new AbortController(),to=setTimeout(()=>ac.abort(),2500);const r=await fetch(OLLAMA+'/api/tags',{signal:ac.signal});clearTimeout(to);const j=await r.json();
+  const ms=(j.models||[]).filter(m=>!/embed/i.test(m.name)&&(m.size||0)<13e9).sort((a,b)=>(b.size||0)-(a.size||0));if(ms.length){ollamaModel=ms[0].name;if(!sample){sample=webSample;aiVia='free'}if(view==='create'){const t=$('#ntext')?.value,n=$('#nname')?.value;render();if(t&&$('#ntext'))$('#ntext').value=t;if(n&&$('#nname'))$('#nname').value=n}}}catch(e){}}
+async function ollamaChat(input,json){const msgs=typeof input==='string'?[{role:'user',content:input}]:input;
+  try{const r=await fetch(OLLAMA+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:ollamaModel,messages:msgs,stream:false,...(json?{format:'json'}:{}),options:{num_ctx:16384,temperature:0.3}})});const j=await r.json();const t=j&&j.message&&j.message.content;if(r.ok&&t&&t.trim()){aiLast='your Mac';return t}}catch(e){}
+  throw{code:'all_out',message:'The AI on your computer didn’t answer. Make sure the Ollama app is open.'}}
+/* no-account free AI (Pollinations): anyone can use it, about one request every 15 seconds per person */
+const POLL_URL='https://text.pollinations.ai/openai',POLL_GAP=16000;let pollNext=0,pollQ=Promise.resolve();
+function pollChat(input){const msgs=typeof input==='string'?[{role:'user',content:input}]:input;
+  const run=async()=>{const wait=pollNext-Date.now();if(wait>0)await new Promise(z=>setTimeout(z,wait));
+    for(let tryN=0;tryN<2;tryN++){pollNext=Date.now()+POLL_GAP;const ac=new AbortController(),to=setTimeout(()=>ac.abort(),150000);
+      try{const r=await fetch(POLL_URL,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:'openai',messages:msgs,private:true}),signal:ac.signal});clearTimeout(to);
+        const raw=await r.text();if(r.status===429&&!tryN){await new Promise(z=>setTimeout(z,POLL_GAP));continue}if(!r.ok)break;
+        let t=raw;try{const j=JSON.parse(raw);t=j&&j.choices?j.choices[0]&&j.choices[0].message&&j.choices[0].message.content:raw}catch(e){}
+        if(t&&String(t).trim()){aiLast='Pollinations';return String(t)}break}catch(e){clearTimeout(to);break}}
+    throw{code:'all_out',message:'The free AI didn’t answer.'}};
+  const pr=pollQ.then(run,run);pollQ=pr.catch(()=>{});return pr}
 const aiMon=()=>new Date().toISOString().slice(0,7);
 const puterOut=()=>{try{return localStorage.getItem('sd:puterOut')===aiMon()}catch(e){return false}};
-function setPuterOut(){try{localStorage.setItem('sd:puterOut',aiMon())}catch(e){}if(FREE_AI)pop('Your free Claude for this month is used up, so Study Desk switched to free backup AI. Claude comes back next month.');renderFoot()}
+function setPuterOut(){try{localStorage.setItem('sd:puterOut',aiMon())}catch(e){}pop('Your free Claude for this month is used up, so Study Desk switched to free backup AI. Claude comes back next month.');renderFoot()}
 async function puterHasFunds(){try{const f=window.puter.auth.getMonthlyUsage;if(typeof f!=='function')return true;const u=await f.call(window.puter.auth);const r=u&&u.allowanceInfo&&u.allowanceInfo.remaining;return!(typeof r==='number'&&r<=0)}catch(e){return true}}
 async function freeChat(input){const msgs=typeof input==='string'?[{role:'user',content:input}]:input;let r,j;
   try{r=await fetch(FREE_AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:msgs,max_tokens:8000})});j=await r.json()}catch(e){throw{code:'all_out',message:'The free backup AI couldn’t be reached.'}}
   if(!r.ok||!j||!j.text)throw{code:'all_out',message:(j&&j.error)||'The free backup AI is used up for today.'};aiLast=j.provider||'free AI';return j.text}
-async function webChat(input){
+async function webChat(input,json){
   if(window.puter&&acct&&!puterOut()){
     if(!(await puterHasFunds()))setPuterOut();
-    else try{const t=await puterChat(input);aiLast='Claude';return t}catch(e){if(e&&e.code==='puter_out')setPuterOut();else if(!FREE_AI)throw e}}
-  if(FREE_AI)return await freeChat(input);
+    else try{const t=await puterChat(input);aiLast='Claude';return t}catch(e){if(e&&e.code==='puter_out')setPuterOut()}}
+  if(FREE_AI){try{return await freeChat(input)}catch(e){}}
+  if(ollamaModel){try{return await ollamaChat(input,json)}catch(e){}}
+  return await pollChat(input);
   throw{code:'all_out',message:puterOut()?'Your free Claude for this month is used up.':'AI isn’t connected.'}}
 const webSample=async(input,opts={})=>{const t=await webChat(input);if(opts.onText)opts.onText({text:t,delta:t});return{text:t,truncated:false}};
-webSample.json=async p=>jsonFrom(await webChat(p+'\n\nReply with only the JSON object, no other text.'));
+webSample.json=async p=>jsonFrom(await webChat(p+'\n\nReply with only the JSON object, no other text.',true));
 webSample.limits=async()=>({images:false});
-const aiName=()=>inClaudeApp()||aiLast==='Claude'?'Claude':'free AI'+(aiLast?` (${aiLast})`:'');
+const aiName=()=>inClaudeApp()||aiLast==='Claude'?'Claude':aiLast==='your Mac'?`the AI on your computer (${ollamaModel})`:'free AI'+(aiLast?` (${aiLast})`:'');
 const btnName=()=>inClaudeApp()||(acct&&!puterOut())?'Make with Claude':'Make with AI';
 
 /* lean version for the website: far fewer AI calls per deck, so free allowances last much longer */
@@ -1591,6 +1611,65 @@ Reply with ONLY JSON: {"title":"short deck title","cards":[{"q":"question","a":"
 
 MATERIAL:
 ${notes}`}
+/* "study brain" for smaller free AIs: small pieces, facts first, then a check that fills gaps */
+function smallPrompt(part,o,k,N,nq){const extra=o.depth==='standard'?'':' For important terms, also add a second card that asks it the other way round (give the description, ask for the term).';
+return`You are a careful study helper. Below is ${N>1?`part ${k+1} of ${N} of`:''} a student's notes.${focusLine(o.focus)}
+Step 1: List EVERY fact in this part as short, complete sentences. Ignore bullets, numbering and "Hint:" notes. If the notes ask a question or have a blank, work out the right answer and list it as a fact. If something in the notes is wrong, list the correct version.
+Step 2: Write one flashcard for EVERY fact.${extra}
+Card rules: the question makes sense on its own and has exactly one right answer. The answer is short (under 25 words). Use your own words. No fill-in-the-blank cards.
+Step 3: Write ${nq} multiple-choice question${nq===1?'':'s'} with 4 options (one correct) and a short explanation.
+${MATHNOTE}
+Example of the exact format:
+{"title":"Cell Cycle","facts":["During interphase the cell grows and copies its DNA."],"cards":[{"q":"During which phase does a cell grow and copy its DNA?","a":"Interphase","t":"Cell cycle"}],"quiz":[{"q":"What happens during interphase?","options":["The cell grows and copies its DNA","The nucleus divides","The cytoplasm splits","The cell dies"],"answer":0,"why":"Interphase is the growth and copying stage."}]}
+Reply with ONLY the JSON.
+
+NOTES:
+${part}`}
+function smallCheckPrompt(part,facts,cards){return`You are checking flashcards against a student's notes.
+NOTES:
+${part}
+
+FACTS FROM THE NOTES:
+${facts.map((f,i)=>`${i}. ${f}`).join('\n')}
+
+FLASHCARDS:
+${cards.map((c,i)=>`${i}. Q: ${c.q} | A: ${c.a}`).join('\n')}
+
+Do three things:
+1. Fix any card that is wrong, unclear, a fragment, or doesn't make sense on its own.
+2. Remove cards that are useless or repeat another card.
+3. For every fact that no card covers yet, write a new card.
+Reply with ONLY JSON: {"fix":[{"i":card number,"q":"fixed question","a":"fixed answer"}],"remove":[card numbers],"add":[{"q":"question","a":"answer","t":"topic"}]}
+Use empty lists when there is nothing to do.`}
+async function aiSmall(text,o,onJob){
+  const size=Math.max(2200,Math.ceil(text.length/8)),parts=splitText(text,size).slice(0,8),N=parts.length;
+  const nq=o.depth==='standard'?2:3;
+  const rs=await Promise.allSettled(parts.map((p,k)=>cj(smallPrompt(p,o,k,N,nq))));
+  const ok=rs.map((r,k)=>r.status==='fulfilled'&&r.value?{k,v:r.value}:null).filter(Boolean);
+  if(!ok.length){const e=rs[0]&&rs[0].reason;if(e&&e.code)throw e;throw{message:'The free AI couldn’t read these notes. Try again, or use Quick make.'}}
+  const seen=new Set(),pieces=ok.map(({k,v})=>({text:parts[k],facts:(Array.isArray(v.facts)?v.facts:[]).map(String).filter(Boolean).slice(0,60),cards:cleanCards(v.cards).filter(c=>{const q=flat(c.q);if(!q||seen.has(q))return false;seen.add(q);return true})}));
+  let quiz=ok.flatMap(({v})=>cleanQuiz(v.quiz));
+  const n0=pieces.reduce((s,p)=>s+p.cards.length,0);onJob(0,`${pieces.reduce((s,p)=>s+p.facts.length,0)} facts, ${n0} cards`);
+  const gj=o.guide?cj(guidePrompt(text.slice(0,30000),o)).catch(()=>null):null;
+  let fixed=0,removed=0,added=0;
+  const groups=[];for(let i=0;i<pieces.length;i+=2)groups.push(pieces.slice(i,i+2));
+  const vs=await Promise.allSettled(groups.map(g=>{const cs=g.flatMap(p=>p.cards);return cj(smallCheckPrompt(g.map(p=>p.text).join('\n\n'),g.flatMap(p=>p.facts),cs))}));
+  let cards=[];
+  groups.forEach((g,k)=>{let cs=g.flatMap(p=>p.cards);const r=vs[k];if(r.status==='fulfilled'&&r.value){const v=r.value,del=new Set();
+      for(const f of (Array.isArray(v.fix)?v.fix:[]))if(f&&Number.isInteger(f.i)&&cs[f.i]&&f.q&&f.a){cs[f.i]={...cs[f.i],q:String(f.q),a:String(f.a)};fixed++}
+      for(const i of (Array.isArray(v.remove)?v.remove:[]))if(Number.isInteger(i)&&cs[i])del.add(i);
+      removed+=del.size;cs=cs.filter((_,i)=>!del.has(i));
+      for(const c of cleanCards(v.add)){const q=flat(c.q);if(!q||seen.has(q))continue;seen.add(q);cs.push(c);added++}}
+    cards.push(...cs)});
+  const fresh=new Set();cards=cards.filter(c=>{const q=flat(c.q);if(fresh.has(q))return false;fresh.add(q);return true});
+  if(!cards.length)throw{message:'The free AI didn’t return any cards. Try again, or use Quick make.'};
+  onJob(1,`${cards.length} cards (${added} added to fill gaps), ${quiz.length} questions`);
+  const checked=vs.some(r=>r.status==='fulfilled');onJob(3,checked?`${fixed} fixed, ${removed} removed`:'skipped');
+  let guide=null;if(gj){const g=await gj;guide=g?cleanGuide(g):null;if(!guide)guide=quickGuide(text,cards);onJob(2,'done')}
+  return{title:String(ok[0].v.title||'').slice(0,60),cards,quiz,guide,summary:[],corrections:[],checked,fixed,removed,outlined:true};
+}
+async function pickMaker(){if(inClaudeApp())return aiMake;if(FREE_AI)return aiLean;if(window.puter&&acct&&!puterOut()){if(await puterHasFunds())return aiLean;setPuterOut()}return aiSmall}
+
 async function aiLean(text,o,onJob){
   const parts=splitText(text,24000).slice(0,4),N=parts.length,lab=i=>N>1?`part ${i+1} of ${N}`:'';
   const first=await cj(leanPrompt(parts[0],o,lab(0)));
@@ -1624,7 +1703,7 @@ const kvCol={
     delete:async()=>{try{await window.puter.kv.del('sd:'+id)}catch(e){}const idx=(kvJ(await window.puter.kv.get('sd:index'))||[]).filter(x=>x!==id);await window.puter.kv.set('sd:index',JSON.stringify(idx))}}}};
 async function acctReady(){try{const u=await window.puter.auth.getUser();acct={name:(u&&(u.username||u.email))||'you'}}catch(e){acct={name:'you'}}enablePuter();renderAcct();if(window.puter.kv)syncWith(kvCol)}
 async function signIn(){try{if(!window.puter)await loadPuter();if(!window.puter.auth.isSignedIn())await window.puter.auth.signIn();if(window.puter.auth.isSignedIn()){await acctReady();pop(`Signed in. Claude AI is on and your decks now save to your account.`);sfx('level')}}catch(e){pop('Sign-in was cancelled or blocked. Allow pop-ups for this site and try again.')}}
-function signOut(){try{window.puter.auth.signOut()}catch(e){}acct=null;sample=FREE_AI?webSample:null;aiVia=FREE_AI?'free':null;col=null;syncState='local';renderAcct();renderFoot();render();pop('Signed out. Your decks are still saved in this browser.')}
+function signOut(){try{window.puter.auth.signOut()}catch(e){}acct=null;sample=webSample;aiVia='free';col=null;syncState='local';renderAcct();renderFoot();render();pop('Signed out. Your decks are still saved in this browser.')}
 function renderAcct(){const e=$('#acct');if(!e)return;if(inClaudeApp()){e.innerHTML='';return}
   e.innerHTML=acct?`<div class="acct on"><span class="av">${esc(acct.name.charAt(0).toUpperCase())}</span><span class="an"><b>${esc(acct.name)}</b><small>Claude AI on · decks saved to your account</small></span><button class="linkb" data-act="signout">Sign out</button></div>`
   :`<button class="btn acctb" data-act="signin">${ic('spark')}Sign in</button><p class="muted" style="margin:2px 6px 0;font-size:12px;line-height:1.4">Free. Turns on Claude AI and saves your decks to your account. You only sign in once.</p>`}
@@ -1672,7 +1751,7 @@ function vCreate(){
   <div class="acts">${sample?`<button class="btn pri" data-act="ai" ${busy?'disabled':''}>${busy?'<span class="spin"></span>Working…':btnName()}</button>`:''}<button class="btn" data-act="quick">Quick make</button><span class="btn file">Load a file<input type="file" id="nfile" accept=".txt,.md,.csv,.tsv,.pdf,text/*,application/pdf"></span>${sample&&imgOK?`<span class="btn file">Add photos of notes<input type="file" id="nphoto" accept="image/*" multiple></span>`:''}</div>
   ${sample&&acct?'':sample?`<div class="connect"><div><b>${ic('spark')}Want even better cards?</b><p class="muted" style="margin:4px 0 0;font-size:14px">Sign in once (free) to use Claude, and your decks save to your account.</p></div><button class="btn" data-act="signin">${ic('spark')}Sign in</button></div>`:`<div class="connect"><div><b>${ic('spark')}Sign in to make cards with Claude</b><p class="muted" style="margin:4px 0 0;font-size:14px">One free sign-in, and you stay signed in. Then paste your notes and Claude writes a card for every fact, fact-checks them, and makes a test and study guide. Your decks also save to your account.</p></div><button class="btn pri" data-act="signin">${ic('spark')}Sign in</button></div>
   <details class="relayd"><summary>No sign-in? Use claude.ai instead</summary><div class="grid3" style="margin:12px 0"><div><label class="lab" for="o-dp">Depth</label><select id="o-dp"><option value="standard">Standard</option><option value="deep" selected>Deep (recommended)</option><option value="exhaustive">Exhaustive</option></select></div><div style="grid-column:span 2"><label class="lab" for="o-x">Anything to focus on? <span class="muted" style="font-weight:400">(optional)</span></label><input id="o-x" placeholder="e.g. I’m worst at the phases of mitosis"></div></div>${relayBox('new','Copy your notes to claude.ai and paste the reply back')}</details>`}
-  <div class="status" id="status"><span class="muted">${sample&&!inClaudeApp()?(acct&&!puterOut()?'Claude is connected through your Puter account. If your free Claude runs out, ':'')+(FREE_AI?(acct&&!puterOut()?'Study Desk switches to free backup AI automatically, then to Quick make if that is used up too. ':'Make with AI uses free AI that reads your notes and writes a card for every fact, a test and a study guide, then fact-checks them. If it’s used up for the day, Study Desk makes the deck with Quick make instead. '+(acct?'Your free Claude is used up this month; it comes back next month. ':'Sign in to use Claude for even better cards. ')):(acct?'':''))+'Quick make is instant and works offline.':sample?'Make with Claude works in careful steps: it reads every line and lists every fact (fixing anything wrong in your notes), writes cards and a test from those facts, writes a study guide, then fact-checks every card and question. It takes its time, often a few minutes for long notes. Quick make is instant and works offline.':''}</span></div></div>`;
+  <div class="status" id="status"><span class="muted">${sample&&!inClaudeApp()?(ollamaModel?`Connected to the AI on your computer (${esc(ollamaModel)}): free and unlimited. `:'')+(acct&&!puterOut()?'Claude is connected through your Puter account. If your free Claude runs out, ':'')+(true?(acct&&!puterOut()?'Study Desk switches to free backup AI automatically, then to Quick make if that is used up too. ':'Make with AI uses free AI that reads your notes and writes a card for every fact, a test and a study guide, then fact-checks them. If it’s used up for the day, Study Desk makes the deck with Quick make instead. '+(acct?'Your free Claude is used up this month; it comes back next month. ':'Sign in to use Claude for even better cards. ')):(acct?'':''))+'Quick make is instant and works offline.':sample?'Make with Claude works in careful steps: it reads every line and lists every fact (fixing anything wrong in your notes), writes cards and a test from those facts, writes a study guide, then fact-checks every card and question. It takes its time, often a few minutes for long notes. Quick make is instant and works offline.':''}</span></div></div>`;
   const shared=`<div class="panel cbox"><div><label class="lab" for="shcode">Share code or copied deck</label><input id="shcode" autocomplete="off" placeholder="e.g. K7PX2M9Q, or paste a deck your friend copied"></div><p class="muted" style="margin:0;font-size:14px">Ask your friend to press <b>Share</b> on their deck.</p><div class="acts"><button class="btn pri" data-act="shopen">Open deck</button></div><div class="status" id="shstat2"></div></div>`;
   const list=`<div class="panel cbox">${imp.into&&cur?'':`<div><label class="lab" for="iname">Deck name</label><input id="iname" placeholder="e.g. Spanish vocab"></div>`}
   <div><label class="lab" for="itext">One card per line</label><textarea id="itext" placeholder="photosynthesis&#9;how plants make food from light&#10;mitochondria&#9;releases energy from food">${esc(st.itext||'')}</textarea></div>
@@ -1883,13 +1962,14 @@ document.addEventListener('click',async e=>{
     case'ai':{const t=$('#ntext').value.trim();if(!t){setStatus('Paste some notes first.',1);break}
       const name=$('#nname').value.trim(),o={depth:$('#o-dp').value,n:$('#o-n').value,diff:$('#o-d').value,focus2:$('#o-f').value,focus:($('#o-x')?.value||'').trim(),src:$('#o-s').value,guide:$('#o-g').checked};
       busy=true;b.disabled=true;b.innerHTML='<span class="spin"></span>Working…';const t0=Date.now();
-      const jl=['Reading every line and listing the facts','Writing cards and a test, then checking nothing was missed',...(o.guide?['Writing the study guide']:[]),'Fact-checking every card and question'],jd=jl.map(()=>''),map=o.guide?[0,1,2,3]:[0,1,null,2];
-      const draw=()=>{const s=$('#status');if(s){s.className='status';s.innerHTML=`<div class="jobs">${jl.map((l,k)=>`<span class="${jd[k]?'done':''}">${jd[k]?ic('check'):'<span class="spin"></span>'} ${l}${jd[k]&&jd[k]!=='done'?` <span class="muted">· ${esc(jd[k])}</span>`:''}</span>`).join('')}<span class="muted">Claude is taking its time to get every card right. ${Math.round((Date.now()-t0)/1000)}s so far. You can leave this tab open and come back.</span></div>`}};draw();
+      const maker=await pickMaker(),small=maker===aiSmall;
+      const jl=[small?'Reading your notes in small pieces and listing the facts':'Reading every line and listing the facts','Writing cards and a test, then checking nothing was missed',...(o.guide?['Writing the study guide']:[]),'Fact-checking every card and question'],jd=jl.map(()=>''),map=o.guide?[0,1,2,3]:[0,1,null,2];
+      const draw=()=>{const s=$('#status');if(s){s.className='status';s.innerHTML=`<div class="jobs">${jl.map((l,k)=>`<span class="${jd[k]?'done':''}">${jd[k]?ic('check'):'<span class="spin"></span>'} ${l}${jd[k]&&jd[k]!=='done'?` <span class="muted">· ${esc(jd[k])}</span>`:''}</span>`).join('')}<span class="muted">${small?(ollamaModel?'The AI on your computer works in small pieces and checks every card, so this takes a few minutes. Keep this tab open.':'The free AI works in small pieces and checks every card, so this takes about 1 to 3 minutes.'):'Claude is taking its time to get every card right.'} ${Math.round((Date.now()-t0)/1000)}s so far. You can leave this tab open and come back.</span></div>`}};draw();
       const tk=setInterval(draw,1000);
-      try{aiLast='';const r=await (inClaudeApp()?aiMake:aiLean)(t,o,(k,det)=>{const j=map[k];if(j!=null){jd[j]=det||'done';draw()}});clearInterval(tk);busy=false;
+      try{aiLast='';const r=await maker(t,o,(k,det)=>{const j=map[k];if(j!=null){jd[j]=det||'done';draw()}});clearInterval(tk);busy=false;
         r.focus=o.focus;r.note=`Made with ${aiName()}: ${r.cards.length} card${r.cards.length===1?'':'s'} and ${r.quiz.length} test question${r.quiz.length===1?'':'s'}${r.checked?`, every one fact-checked (${r.fixed} fixed, ${r.removed} removed)`:''}${r.corrections.length?`. It also found ${r.corrections.length} mistake${r.corrections.length>1?'s':''} in your notes (see below)`:''}.`;addDeck(name,t,r);sfx('win');gain(20,5)}
       catch(err){clearInterval(tk);busy=false;b.disabled=false;b.textContent=btnName();
-        if(err?.code==='all_out'||err?.code==='puter_out'){const c=quickMake(t);if(c.length){addDeck(name,t,{cards:c,guide:quickGuide(t,c),note:`The AI is used up for now (${esc(err.message||'')}), so this deck was made with Quick make: ${c.length} card${c.length===1?'':'s'}. AI comes back ${puterOut()&&!FREE_AI?'next month':'tomorrow'}, or use Study Desk in the Claude app.`});break}setStatus((err.message||'The AI is used up for now.')+' Try Quick make, or Study Desk in the Claude app.',1);renderFoot();break}
+        if(err?.code==='all_out'||err?.code==='puter_out'){const c=quickMake(t);if(c.length){addDeck(name,t,{cards:c,guide:quickGuide(t,c),note:`The AI is used up for now (${esc(err.message||'')}), so this deck was made with Quick make: ${c.length} card${c.length===1?'':'s'}. Try Make with AI again in a few minutes, or use Study Desk in the Claude app.`});break}setStatus((err.message||'The AI is used up for now.')+' Try Quick make, or Study Desk in the Claude app.',1);renderFoot();break}
         if(err?.code==='not_granted'){sample=null;render();$('#ntext').value=t;$('#nname').value=name;setStatus('Claude isn’t available here. Quick make still works.',1)}
         else setStatus(err?.code==='rate_limited'?'Claude is busy right now. Wait a minute and try again, or use Quick make.':(err?.message||'Something went wrong. Try again, or use Quick make.'),1)}
       break}
@@ -1946,7 +2026,7 @@ document.addEventListener('keydown',e=>{
 if(!(window.claude&&typeof window.claude.use==='function'))dl={save:async({filename,data})=>{const u=URL.createObjectURL(new Blob([data],{type:'text/plain'})),x=document.createElement('a');x.href=u;x.download=filename;document.body.appendChild(x);x.click();x.remove();setTimeout(()=>URL.revokeObjectURL(u),4000)}};
 if(INIT[view])INIT[view](deck());render();sideStats();renderFoot();checkBadges();
 applyTheme();
-if(!(window.claude&&typeof window.claude.use==='function')){if(FREE_AI&&!sample){sample=webSample;aiVia='free';render()}renderAcct();loadPuter().then(()=>{try{if(window.puter.auth.isSignedIn())acctReady()}catch(e){}}).catch(()=>{})}
+if(!(window.claude&&typeof window.claude.use==='function')){if(!sample){sample=webSample;aiVia='free';render()}renderAcct();findOllama();loadPuter().then(()=>{try{if(window.puter.auth.isSignedIn())acctReady()}catch(e){}}).catch(()=>{})}
 if(window.claude&&typeof window.claude.use==='function'){
   const keep=()=>{const t=$('#ntext')?.value,n=$('#nname')?.value;render();if(t)$('#ntext').value=t;if(n)$('#nname').value=n};
   window.claude.use('sample').then(async s=>{if(!s)return;sample=s;try{const l=await s.limits();imgOK=!!(l&&l.images)}catch(e){}if(view==='create'&&ctab==='notes')keep();else if(['home','guide'].includes(view))render()}).catch(()=>{});
