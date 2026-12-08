@@ -572,6 +572,7 @@ V.cards=d=>{
   <div class="fcw"><button class="starb${c.star?' on':''}" data-act="star" data-id="${c.id}" aria-label="Star card">${ic('star',c.star)}</button>
   ${canSay()?`<button class="spk fspk" data-act="sayc" aria-label="Read aloud">${ic('spk')}</button>`:''}<button class="flip${st.flip?' on':''}" data-act="flip" aria-label="Flip card"><div class="fin"><div class="face${lg(f)}"><small>${st.front==='q'?'Term':'Definition'}</small>${st.front==='q'?imgTag(c.img):''}<span>${esc(f)}</span></div><div class="face back${lg(b)}"><small>${st.front==='q'?'Definition':'Term'}</small>${st.front==='a'?imgTag(c.img):''}<span>${esc(b)}</span></div></div></button></div>
   <div class="row"><button class="btn" data-act="prev" aria-label="Previous">${ic('back')}</button><button class="btn" data-act="again">Still learning</button><button class="btn good" data-act="know">I know it</button><button class="btn" data-act="next" aria-label="Next"><span style="display:flex;transform:scaleX(-1)">${ic('back')}</span></button></div>
+  ${sample?`<div class="row" style="margin-top:6px"><button class="btn ghost" data-act="fixcard" data-id="${c.id}">${ic('spark')}Fix this card</button></div>`:''}
   <p class="kbd">Tap to flip · swipe right if you know it, left if you’re still learning · keys: Space, ← →, 1, 2</p>`;
 };
 function fcMove(n){const L=st.list.length;if(!L)return;st.i=(st.i+n+L)%L;st.flip=false;render()}
@@ -1668,7 +1669,72 @@ async function aiSmall(text,o,onJob){
   let guide=null;if(gj){const g=await gj;guide=g?cleanGuide(g):null;if(!guide)guide=quickGuide(text,cards);onJob(2,'done')}
   return{title:String(ok[0].v.title||'').slice(0,60),cards,quiz,guide,summary:[],corrections:[],checked,fixed,removed,outlined:true};
 }
-async function pickMaker(){if(inClaudeApp())return aiMake;if(FREE_AI)return aiLean;if(window.puter&&acct&&!puterOut()){if(await puterHasFunds())return aiLean;setPuterOut()}return aiSmall}
+/* ---------- TEAM MODE: every available AI gets a job ---------- */
+const TEAM_NAMES={ollama:'your Mac',helper:'free AI',poll:'Pollinations',claude:'Claude'};
+let teamUsed={write:new Set(),check:new Set()},aiTeamDesc='';
+async function helperCall(prompt,role){let r,j;try{r=await fetch(FREE_AI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({messages:[{role:'user',content:prompt}],max_tokens:8000,role})});j=await r.json()}catch(e){throw{code:'all_out'}}
+  if(!r.ok||!j||!j.text)throw{code:'all_out'};return{text:j.text,who:j.provider==='OpenRouter'&&/claude/i.test(j.model||'')?'Claude':(j.provider||'free AI')}}
+async function provCall(p,prompt){
+  if(p==='claude'){try{return{text:await puterChat(prompt),who:'Claude'}}catch(e){if(e&&e.code==='puter_out')setPuterOut();throw e}}
+  if(p==='helper')return await helperCall(prompt,'write');
+  if(p==='helperCheck')return await helperCall(prompt,'check');
+  if(p==='helperBest')return await helperCall(prompt,'best');
+  if(p==='ollama')return{text:await ollamaChat(prompt,true),who:'your Mac'};
+  return{text:await pollChat(prompt),who:'Pollinations'}}
+async function tryJ(list,prompt,kind){let last;for(const p of list){if(p==='claude'&&puterOut())continue;
+  try{const r=await provCall(p,prompt+'\n\nReply with only the JSON object, no other text.');const v=jsonFrom(r.text);teamUsed[kind].add(r.who);return v}catch(e){last=e}}
+  throw last||{code:'all_out',message:'No AI answered.'}}
+const tWords=s=>new Set(String(s).toLowerCase().replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(w=>w.length>3&&!/^(what|which|when|where|does|that|this|with|from|into|have|they|their|there|about|called|happens)$/.test(w)));
+function overlap(a,b){if(!a.size||!b.size)return 0;let n=0;for(const w of a)if(b.has(w))n++;return n/Math.min(a.size,b.size)}
+function mergeCards(list){const out=[];for(const c of list){const w=tWords(c.q);const i=out.findIndex(o=>flat(o.q)===flat(c.q)||(overlap(o._w,w)>=.8&&overlap(tWords(o.a),tWords(c.a))>=.5));
+  if(i<0)out.push({...c,_w:w});else if(String(c.a).length>String(out[i].a).length)out[i]={...c,_w:w}}return out}
+function uncovered(facts,cards){const cw=cards.map(c=>tWords(c.q+' '+c.a));return facts.filter(f=>{const fw=tWords(f);if(fw.size<2)return false;return!cw.some(w=>{let n=0;for(const x of fw)if(w.has(x))n++;return n/fw.size>=.6})})}
+async function aiTeam(text,o,onJob){
+  teamUsed={write:new Set(),check:new Set()};
+  let claudeOK=false;if(window.puter&&acct&&!puterOut()){if(await puterHasFunds())claudeOK=true;else setPuterOut()}
+  const base=[...(ollamaModel?['ollama']:[]),...(FREE_AI?['helper']:[]),'poll'];
+  const bestW=o.best?[...(claudeOK?['claude']:[]),...(FREE_AI?['helperBest']:[])]:[];
+  const writers=[...bestW,...base,...(claudeOK&&!o.best?['claude']:[])];
+  const second=bestW.length?base[0]:(writers.length>1&&writers[1]!=='claude'?writers[1]:null);
+  const checkers=[...(claudeOK?['claude']:[]),...(FREE_AI?[o.best?'helperBest':'helperCheck']:[]),...(ollamaModel?['ollama']:[]),'poll'];
+  const size=Math.max(2200,Math.ceil(text.length/8)),parts=splitText(text,size).slice(0,8),N=parts.length,nq=o.depth==='standard'?2:3;
+  // 1. two writers per piece
+  const rs=await Promise.all(parts.map(async(p,k)=>{const pr=smallPrompt(p,o,k,N,nq);
+    const [a,b]=await Promise.allSettled([tryJ(writers,pr,'write'),second?tryJ([second,...writers.filter(w=>w!==second)],pr,'write'):Promise.reject(0)]);
+    const vs=[a,b].filter(x=>x.status==='fulfilled'&&x.value).map(x=>x.value);return{k,vs}}));
+  const pieces=rs.filter(r=>r.vs.length).map(r=>{const facts=[],fs=new Set();for(const v of r.vs)for(const f of (Array.isArray(v.facts)?v.facts:[]).map(String)){const key=flat(f);if(key&&!fs.has(key)){fs.add(key);facts.push(f)}}
+    return{text:parts[r.k],facts:facts.slice(0,80),cards:mergeCards(r.vs.flatMap(v=>cleanCards(v.cards))),title:r.vs[0].title,quiz:r.vs.flatMap(v=>cleanQuiz(v.quiz))}});
+  if(!pieces.length)throw{code:'all_out',message:'None of the AIs answered.'};
+  let quiz=[];const qs=new Set();for(const q of pieces.flatMap(p=>p.quiz)){const k=flat(q.q);if(k&&!qs.has(k)){qs.add(k);quiz.push(q)}}
+  const nf=pieces.reduce((s,p)=>s+p.facts.length,0);onJob(0,`${nf} facts from ${teamUsed.write.size>1?teamUsed.write.size+' AIs':'the AI'}`);
+  const gj=o.guide?tryJ(writers,guidePrompt(text.slice(0,30000),o),'write').catch(()=>null):null;
+  // 2. checker (Claude when available) fixes cards and fills every gap
+  let fixed=0,removed=0,added=0,cards=[];const groups=[];for(let i=0;i<pieces.length;i+=2)groups.push(pieces.slice(i,i+2));
+  const vs=await Promise.allSettled(groups.map(g=>{const cs=g.flatMap(p=>p.cards),facts=g.flatMap(p=>p.facts),miss=uncovered(facts,cs);
+    return tryJ(checkers,smallCheckPrompt(g.map(p=>p.text).join('\n\n'),facts,cs)+(miss.length?`\n\nThese facts seem to have NO card yet. Write a card for each one:\n${miss.map(f=>'- '+f).join('\n')}`:''),'check')}));
+  const seen=new Set();
+  groups.forEach((g,k)=>{let cs=g.flatMap(p=>p.cards);const r=vs[k];if(r.status==='fulfilled'&&r.value){const v=r.value,del=new Set();
+      for(const f of (Array.isArray(v.fix)?v.fix:[]))if(f&&Number.isInteger(f.i)&&cs[f.i]&&f.q&&f.a){cs[f.i]={...cs[f.i],q:String(f.q),a:String(f.a)};fixed++}
+      for(const i of (Array.isArray(v.remove)?v.remove:[]))if(Number.isInteger(i)&&cs[i])del.add(i);removed+=del.size;cs=cs.filter((_,i)=>!del.has(i));
+      for(const c of cleanCards(v.add)){cs.push(c);added++}}
+    for(const c of mergeCards(cs)){const q=flat(c.q);if(!q||seen.has(q))continue;seen.add(q);delete c._w;cards.push(c)}});
+  if(!cards.length)throw{message:'The AIs didn’t return any cards. Try again, or use Quick make.'};
+  if(o.best){const cb=[];for(let i=0;i<cards.length;i+=40)cb.push(i);const del=new Set(),delQ=new Set();
+    const v2=await Promise.allSettled(cb.map((s0,k)=>tryJ(checkers,verifyPrompt(text.slice(0,40000),cards.slice(s0,s0+40),k?[]:quiz,o),'check')));
+    v2.forEach((r2,k)=>{if(r2.status!=='fulfilled'||!r2.value)return;const v=r2.value,s0=cb[k];
+      for(const f of (Array.isArray(v.fix)?v.fix:[])){const i=s0+(f&&f.i|0);if(f&&f.q&&f.a&&f.i>=0&&f.i<40&&cards[i]){cards[i]={...cards[i],q:String(f.q),a:String(f.a)};fixed++}}
+      for(const i of (Array.isArray(v.remove)?v.remove:[]))if(Number.isInteger(i)&&i>=0&&i<40&&cards[s0+i])del.add(s0+i);
+      if(k===0){for(const f of (Array.isArray(v.qfix)?v.qfix:[])){if(!f||!Number.isInteger(f.i))continue;const c=cleanQuiz([f])[0];if(c&&quiz[f.i]){quiz[f.i]=c;fixed++}}for(const i of (Array.isArray(v.qremove)?v.qremove:[]))if(Number.isInteger(i)&&quiz[i])delQ.add(i)}});
+    removed+=del.size+delQ.size;cards=cards.filter((_,i)=>!del.has(i));quiz=quiz.filter((_,i)=>!delQ.has(i))}
+  onJob(1,`${cards.length} cards (${added} added to fill gaps), ${quiz.length} questions`);
+  const checked=vs.some(r=>r.status==='fulfilled');onJob(3,checked?`${fixed} fixed, ${removed} removed`:'skipped');
+  let guide=null;if(gj){const g=await gj;guide=g?cleanGuide(g):null;if(!guide)guide=quickGuide(text,cards);onJob(2,'done')}
+  const W=[...teamUsed.write],C=[...teamUsed.check];
+  const nm=x=>x==='your Mac'?'the AI on your Mac':x;aiTeamDesc=!W.length?'':W.length>1?`Made by a team (${W.map(nm).join(' + ')} wrote${C.length?`, ${C.map(nm).join(' + ')} checked${o.best?' twice':''}`:''})`:`Made with ${nm(W[0])}${C.length&&C.join()!==W[0]?`, checked by ${C.map(nm).join(' + ')}`:''}`;
+  return{title:String(pieces[0].title||'').slice(0,60),cards,quiz,guide,summary:[],corrections:[],checked,fixed,removed,outlined:true};
+}
+
+async function pickMaker(){return inClaudeApp()?aiMake:aiTeam}
 
 async function aiLean(text,o,onJob){
   const parts=splitText(text,24000).slice(0,4),N=parts.length,lab=i=>N>1?`part ${i+1} of ${N}`:'';
@@ -1746,7 +1812,7 @@ function vCreate(){
   const notes=`<div class="panel cbox"><div><label class="lab" for="nname">Deck name</label><input id="nname" placeholder="e.g. Biology – Chapter 4"></div>
   <div><label class="lab" for="ntext">Your notes</label><textarea id="ntext" placeholder="Paste anything: messy class notes, a textbook section, an article, a vocab list, or even just a topic name…"></textarea></div>
   ${sample?`<div class="grid3"><div><label class="lab" for="o-dp">Depth</label><select id="o-dp"><option value="standard">Standard · one card per fact</option><option value="deep" selected>Deep · facts from 2 angles</option><option value="exhaustive">Exhaustive · every angle, double-checked</option></select></div><div><label class="lab" for="o-n">How many cards</label><select id="o-n"><option value="auto" selected>As many as needed</option><option>20</option><option>40</option><option>60</option><option>100</option></select></div><div><label class="lab" for="o-d">Difficulty</label><select id="o-d"><option value="easy">Easy</option><option value="medium" selected>Medium</option><option value="hard (exam level)">Hard</option></select></div><div><label class="lab" for="o-f">Focus</label><select id="o-f"><option value="everything: key terms, concepts, facts and processes">Everything</option><option value="key terms and definitions">Vocabulary</option><option value="concepts and how things work">Concepts</option><option value="names, dates, numbers and facts">Facts &amp; dates</option></select></div></div>
-  <div class="grid3" style="grid-template-columns:minmax(0,2fr) minmax(0,1fr)"><div><label class="lab" for="o-s">Source</label><select id="o-s"><option value="extra" selected>My notes, plus background Claude knows</option><option value="notes">Only what’s in my notes</option></select></div><label style="display:flex;gap:10px;align-items:center;cursor:pointer;padding-top:22px"><input type="checkbox" id="o-g" checked style="width:20px;height:20px"> Write a study guide too</label></div>
+  <div class="grid3" style="grid-template-columns:minmax(0,2fr) minmax(0,1fr)"><div><label class="lab" for="o-s">Source</label><select id="o-s"><option value="extra" selected>My notes, plus background Claude knows</option><option value="notes">Only what’s in my notes</option></select></div><label style="display:flex;gap:10px;align-items:center;cursor:pointer;padding-top:22px"><input type="checkbox" id="o-g" checked style="width:20px;height:20px"> Write a study guide too</label></div>${inClaudeApp()?'':`<label style="display:flex;gap:10px;align-items:flex-start;cursor:pointer;margin-top:10px"><input type="checkbox" id="o-b" style="width:20px;height:20px;flex:none;margin-top:2px"><span><b>Best quality</b> <span class="muted">· Claude writes the cards, the other AIs fill gaps, then Claude double-checks. Slower, and uses more Claude. Best before a big test.</span></span></label>`}
   <div><label class="lab" for="o-x">Anything to focus on? <span class="muted" style="font-weight:400">(optional)</span></label><input id="o-x" placeholder="e.g. Focus on WW1. I’m worst at the causes of the war, so give me extra practice there."></div>`:''}
   <div class="acts">${sample?`<button class="btn pri" data-act="ai" ${busy?'disabled':''}>${busy?'<span class="spin"></span>Working…':btnName()}</button>`:''}<button class="btn" data-act="quick">Quick make</button><span class="btn file">Load a file<input type="file" id="nfile" accept=".txt,.md,.csv,.tsv,.pdf,text/*,application/pdf"></span>${sample&&imgOK?`<span class="btn file">Add photos of notes<input type="file" id="nphoto" accept="image/*" multiple></span>`:''}</div>
   ${sample&&acct?'':sample?`<div class="connect"><div><b>${ic('spark')}Want even better cards?</b><p class="muted" style="margin:4px 0 0;font-size:14px">Sign in once (free) to use Claude, and your decks save to your account.</p></div><button class="btn" data-act="signin">${ic('spark')}Sign in</button></div>`:`<div class="connect"><div><b>${ic('spark')}Sign in to make cards with Claude</b><p class="muted" style="margin:4px 0 0;font-size:14px">One free sign-in, and you stay signed in. Then paste your notes and Claude writes a card for every fact, fact-checks them, and makes a test and study guide. Your decks also save to your account.</p></div><button class="btn pri" data-act="signin">${ic('spark')}Sign in</button></div>
@@ -1855,6 +1921,16 @@ document.addEventListener('click',async e=>{
     case'exgo':exSave();st.i=Math.max(0,Math.min(st.qs.length-1,i));render();$('#exw')?.focus();break;
     case'exsubmit':{if(!b.dataset.sure){const un=st.qs.length-Object.values(st.ans).filter(x=>x!=null&&x!=='').length;b.dataset.sure='1';b.textContent=un?`${un} unanswered · tap again`:'Tap again to hand in';b.classList.add('pri');break}exSubmit(false);break}
     case'mflip':mFlip(i);break;
+    case'fixcard':{const c=card(b.dataset.id);if(!c||!sample)break;b.disabled=true;b.innerHTML='<span class="spin"></span>Fixing…';
+      const pr=`A student flagged this flashcard as wrong, unclear or incomplete. Using their notes below (and accurate knowledge), rewrite it so the question is clear, makes sense on its own and has exactly one right answer, and the answer is complete and correct (under 35 words). If it is already correct, complete and clear, keep it the same.
+Reply with ONLY JSON: {"q":"question","a":"answer","changed":true or false,"why":"one short sentence saying what you fixed"}
+
+CARD: Q: ${c.q} | A: ${c.a}
+
+NOTES:
+${String(d.notes||'').slice(0,20000)||'(no notes saved; use accurate knowledge)'}`;
+      try{const v=await sample.json(pr);if(v&&v.q&&v.a&&v.changed!==false&&(String(v.q)!==c.q||String(v.a)!==c.a)){c.q=String(v.q);c.a=String(v.a);save();render();pop('Card fixed'+(v.why?': '+String(v.why).slice(0,140):'.'))}else{render();pop('This card already looks right'+(v&&v.why?': '+String(v.why).slice(0,140):'.'))}}
+      catch(e){render();pop('Couldn’t fix it right now. Try again in a bit, or edit it yourself.')}break}
     case'xpick':if(st.q&&!st.q.done)xoAnswer(i===st.q.answer,i,'');break;
     case'xskip':xoAnswer(false,null,'');break;
     case'xover':if(st.q){st.q.ok=true;st.right++;st.wrong--;xoDraw()}break;
@@ -1960,14 +2036,14 @@ document.addEventListener('click',async e=>{
       if(st.imp.into&&d){d.cards.push(...norm({cards:r}).cards);save();go('home')}else addDeck($('#iname')?.value.trim(),'',{cards:r});break}
     case'quick':{const t=$('#ntext').value.trim();if(!t){setStatus('Paste some notes first.',1);break}const c=quickMake(t);if(!c.length){setStatus('Couldn’t find facts to turn into cards. Try “Term: meaning” lines'+(sample?', or Make with Claude.':'.'),1);break}const messy=c.length<8||(t.match(/_{2,}/g)||[]).length>3;addDeck($('#nname').value.trim(),t,{cards:c,guide:quickGuide(t,c),note:`Made with Quick make: ${c.length} card${c.length===1?'':'s'} found by simple patterns.${messy?' These notes look messy, so some facts were probably skipped.':''}${sample?' For deeper, fact-checked cards from everything in your notes, use “Rebuild with Claude” below.':' Quick make doesn’t use AI. For Claude-made cards, a test and a study guide, open Study Desk in the Claude app.'}`});break}
     case'ai':{const t=$('#ntext').value.trim();if(!t){setStatus('Paste some notes first.',1);break}
-      const name=$('#nname').value.trim(),o={depth:$('#o-dp').value,n:$('#o-n').value,diff:$('#o-d').value,focus2:$('#o-f').value,focus:($('#o-x')?.value||'').trim(),src:$('#o-s').value,guide:$('#o-g').checked};
+      const name=$('#nname').value.trim(),o={depth:$('#o-dp').value,n:$('#o-n').value,diff:$('#o-d').value,focus2:$('#o-f').value,focus:($('#o-x')?.value||'').trim(),src:$('#o-s').value,guide:$('#o-g').checked,best:!!$('#o-b')?.checked};
       busy=true;b.disabled=true;b.innerHTML='<span class="spin"></span>Working…';const t0=Date.now();
-      const maker=await pickMaker(),small=maker===aiSmall;
+      const maker=await pickMaker(),small=maker===aiTeam;aiTeamDesc='';
       const jl=[small?'Reading your notes in small pieces and listing the facts':'Reading every line and listing the facts','Writing cards and a test, then checking nothing was missed',...(o.guide?['Writing the study guide']:[]),'Fact-checking every card and question'],jd=jl.map(()=>''),map=o.guide?[0,1,2,3]:[0,1,null,2];
-      const draw=()=>{const s=$('#status');if(s){s.className='status';s.innerHTML=`<div class="jobs">${jl.map((l,k)=>`<span class="${jd[k]?'done':''}">${jd[k]?ic('check'):'<span class="spin"></span>'} ${l}${jd[k]&&jd[k]!=='done'?` <span class="muted">· ${esc(jd[k])}</span>`:''}</span>`).join('')}<span class="muted">${small?(ollamaModel?'The AI on your computer works in small pieces and checks every card, so this takes a few minutes. Keep this tab open.':'The free AI works in small pieces and checks every card, so this takes about 1 to 3 minutes.'):'Claude is taking its time to get every card right.'} ${Math.round((Date.now()-t0)/1000)}s so far. You can leave this tab open and come back.</span></div>`}};draw();
+      const draw=()=>{const s=$('#status');if(s){s.className='status';s.innerHTML=`<div class="jobs">${jl.map((l,k)=>`<span class="${jd[k]?'done':''}">${jd[k]?ic('check'):'<span class="spin"></span>'} ${l}${jd[k]&&jd[k]!=='done'?` <span class="muted">· ${esc(jd[k])}</span>`:''}</span>`).join('')}<span class="muted">${small?'Team mode: your AIs each write cards for every piece of your notes, then '+(acct&&!puterOut()?'Claude':'a checker AI')+' fixes them and fills every gap. This takes about 2 to 5 minutes. Keep this tab open.':'Claude is taking its time to get every card right.'} ${Math.round((Date.now()-t0)/1000)}s so far. You can leave this tab open and come back.</span></div>`}};draw();
       const tk=setInterval(draw,1000);
       try{aiLast='';const r=await maker(t,o,(k,det)=>{const j=map[k];if(j!=null){jd[j]=det||'done';draw()}});clearInterval(tk);busy=false;
-        r.focus=o.focus;r.note=`Made with ${aiName()}: ${r.cards.length} card${r.cards.length===1?'':'s'} and ${r.quiz.length} test question${r.quiz.length===1?'':'s'}${r.checked?`, every one fact-checked (${r.fixed} fixed, ${r.removed} removed)`:''}${r.corrections.length?`. It also found ${r.corrections.length} mistake${r.corrections.length>1?'s':''} in your notes (see below)`:''}.`;addDeck(name,t,r);sfx('win');gain(20,5)}
+        r.focus=o.focus;r.note=`${aiTeamDesc&&!inClaudeApp()?aiTeamDesc:'Made with '+aiName()}: ${r.cards.length} card${r.cards.length===1?'':'s'} and ${r.quiz.length} test question${r.quiz.length===1?'':'s'}${r.checked?`, every one fact-checked (${r.fixed} fixed, ${r.removed} removed)`:''}${r.corrections.length?`. It also found ${r.corrections.length} mistake${r.corrections.length>1?'s':''} in your notes (see below)`:''}.`;addDeck(name,t,r);sfx('win');gain(20,5)}
       catch(err){clearInterval(tk);busy=false;b.disabled=false;b.textContent=btnName();
         if(err?.code==='all_out'||err?.code==='puter_out'){const c=quickMake(t);if(c.length){addDeck(name,t,{cards:c,guide:quickGuide(t,c),note:`The AI is used up for now (${esc(err.message||'')}), so this deck was made with Quick make: ${c.length} card${c.length===1?'':'s'}. Try Make with AI again in a few minutes, or use Study Desk in the Claude app.`});break}setStatus((err.message||'The AI is used up for now.')+' Try Quick make, or Study Desk in the Claude app.',1);renderFoot();break}
         if(err?.code==='not_granted'){sample=null;render();$('#ntext').value=t;$('#nname').value=name;setStatus('Claude isn’t available here. Quick make still works.',1)}
