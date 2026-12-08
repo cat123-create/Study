@@ -1626,6 +1626,13 @@ Reply with ONLY the JSON.
 
 NOTES:
 ${part}`}
+function topicPrompt(topic,o,part,nq){const parts=['the most important people, places, dates and events','the causes and background','the key terms and ideas','the results, effects and why it matters'];return`You are an expert teacher. A student wants to study this topic and gave no notes: "${topic}".${focusLine(o.focus)}
+Write accurate flashcards about ${parts[part]} of this topic, at a ${o.diff} level for a middle or high school student. Only include facts you are sure are correct.
+Step 1: List 10 to 15 important, accurate facts about ${parts[part]} of "${topic}", as short complete sentences.
+Step 2: Write one flashcard for each fact. Card rules: the question makes sense on its own and has exactly one right answer; the answer is short (under 25 words); no fill-in-the-blank cards.
+Step 3: Write ${nq} multiple-choice questions with 4 options (one correct) and a short explanation.
+Reply with ONLY JSON in this format:
+{"title":"short deck title","facts":["fact"],"cards":[{"q":"question","a":"answer","t":"topic"}],"quiz":[{"q":"question","options":["A","B","C","D"],"answer":0,"why":"explanation"}]}`}
 function smallCheckPrompt(part,facts,cards){return`You are checking flashcards against a student's notes.
 NOTES:
 ${part}
@@ -1697,9 +1704,10 @@ async function aiTeam(text,o,onJob){
   const writers=[...bestW,...base,...(claudeOK&&!o.best?['claude']:[])];
   const second=bestW.length?base[0]:(writers.length>1&&writers[1]!=='claude'?writers[1]:null);
   const checkers=[...(claudeOK?['claude']:[]),...(FREE_AI?[o.best?'helperBest':'helperCheck']:[]),...(ollamaModel?['ollama']:[]),'poll'];
-  const size=Math.max(2200,Math.ceil(text.length/8)),parts=splitText(text,size).slice(0,8),N=parts.length,nq=o.depth==='standard'?2:3;
+  const isTopic=text.trim().length<200&&o.src!=='notes';
+  const size=Math.max(2200,Math.ceil(text.length/8)),parts=isTopic?[0,1,2,3].map(()=>text.trim()):splitText(text,size).slice(0,8),N=parts.length,nq=o.depth==='standard'?2:3;
   // 1. two writers per piece
-  const rs=await Promise.all(parts.map(async(p,k)=>{const pr=smallPrompt(p,o,k,N,nq);
+  const rs=await Promise.all(parts.map(async(p,k)=>{const pr=isTopic?topicPrompt(p,o,k,nq):smallPrompt(p,o,k,N,nq);
     const [a,b]=await Promise.allSettled([tryJ(writers,pr,'write'),second?tryJ([second,...writers.filter(w=>w!==second)],pr,'write'):Promise.reject(0)]);
     const vs=[a,b].filter(x=>x.status==='fulfilled'&&x.value).map(x=>x.value);return{k,vs}}));
   const pieces=rs.filter(r=>r.vs.length).map(r=>{const facts=[],fs=new Set();for(const v of r.vs)for(const f of (Array.isArray(v.facts)?v.facts:[]).map(String)){const key=flat(f);if(key&&!fs.has(key)){fs.add(key);facts.push(f)}}
@@ -1711,7 +1719,7 @@ async function aiTeam(text,o,onJob){
   // 2. checker (Claude when available) fixes cards and fills every gap
   let fixed=0,removed=0,added=0,cards=[];const groups=[];for(let i=0;i<pieces.length;i+=2)groups.push(pieces.slice(i,i+2));
   const vs=await Promise.allSettled(groups.map(g=>{const cs=g.flatMap(p=>p.cards),facts=g.flatMap(p=>p.facts),miss=uncovered(facts,cs);
-    return tryJ(checkers,smallCheckPrompt(g.map(p=>p.text).join('\n\n'),facts,cs)+(miss.length?`\n\nThese facts seem to have NO card yet. Write a card for each one:\n${miss.map(f=>'- '+f).join('\n')}`:''),'check')}));
+    return tryJ(checkers,smallCheckPrompt(isTopic?`TOPIC: ${text.trim()}\n(The student gave only a topic, not notes. Check every card against accurate, well-known facts about this topic, and fix or remove anything wrong.)`:g.map(p=>p.text).join('\n\n'),facts,cs)+(miss.length?`\n\nThese facts seem to have NO card yet. Write a card for each one:\n${miss.map(f=>'- '+f).join('\n')}`:''),'check')}));
   const seen=new Set();
   groups.forEach((g,k)=>{let cs=g.flatMap(p=>p.cards);const r=vs[k];if(r.status==='fulfilled'&&r.value){const v=r.value,del=new Set();
       for(const f of (Array.isArray(v.fix)?v.fix:[]))if(f&&Number.isInteger(f.i)&&cs[f.i]&&f.q&&f.a){cs[f.i]={...cs[f.i],q:String(f.q),a:String(f.a)};fixed++}
